@@ -1,0 +1,17 @@
+# Slurm job builder — notebook GUI for IGB Biocluster 4
+#
+# Install:  pip install -r requirements.txt
+#
+# Deliberately small. The cluster connection shells out to your system `ssh`,
+# inheriting ~/.ssh/config, your keys and your agent — so there is no SSH library
+# here, no password handling, and nothing to store. `ssh igb` must already work
+# in a terminal before the notebook will connect.
+
+ipywidgets>=8.0          # the GUI controls
+notebook>=7.0            # or swap for jupyterlab>=4.0 if you prefer Lab
+
+# jupyterlab>=4.0        # uncomment instead of `notebook` if that's your setup
+
+# Nothing else is required. igb_slurm.py is standard library only, so it can be
+# imported and unit-tested without any of the above:
+#     python -c "import igb_slurm as S; print(sorted(S.PARTITIONS))"
