@@ -397,6 +397,15 @@ def launch(remote_base="~/evo2_jobs"):
     w_perfile = W.Checkbox(value=True, description="Also write one file per sequence "
                            "(per_sequence/<id>.npz)", layout=W.Layout(width="620px"),
                            indent=False)
+    w_csv_mean = W.Checkbox(value=True, description="per sequence", indent=False,
+                            layout=W.Layout(width="180px"))
+    w_csv_base = W.Checkbox(value=True, description="per base", indent=False,
+                            layout=W.Layout(width="150px"))
+    w_csv_res = W.Checkbox(value=False, description="per residue", indent=False,
+                           layout=W.Layout(width="160px"))
+    csv_note = W.HTML("<small>CSV opens in Excel and labels its rows and columns, but is "
+                      "much larger than .npz. Per-base and per-residue CSVs are written "
+                      "one file per sequence, under <code>csv/</code>.</small>")
     codon_note = W.HTML("<small>Evo 2 is a DNA model: it has one vector per <b>base</b>, not "
                         "per amino acid. For a coding sequence, the per-residue vector is the "
                         "mean of its codon's 3 bases.</small>")
@@ -517,6 +526,8 @@ def launch(remote_base="~/evo2_jobs"):
                            W.HTML("<b>Output</b> <small>(sequences are treated independently; "
                                   "nothing is compared across them)</small>"),
                            w_mean, w_tok, w_codon, codon_note, w_frame, w_loglik, w_perfile,
+                           W.HTML("<b>Readable CSV copies</b>"),
+                           W.HBox([w_csv_mean, w_csv_base, w_csv_res]), csv_note,
                            w_chunk, set_note, env_box, res_box])
 
     # ================================================================== 3. run
@@ -549,6 +560,9 @@ def launch(remote_base="~/evo2_jobs"):
             cmd += ["--pool"] + _pool() + ["--chunk", str(w_chunk.value)]
             if w_codon.value:
                 cmd += ["--frame", str(w_frame.value)]
+            csv = [c for c, w in (("mean", w_csv_mean), ("base", w_csv_base),
+                                  ("residue", w_csv_res)) if w.value]
+            cmd += ["--csv"] + csv
             if not w_loglik.value:
                 cmd += ["--no-loglik"]
             if w_perfile.value:
@@ -583,6 +597,21 @@ def launch(remote_base="~/evo2_jobs"):
                 notes.append("Per-residue output: %d sequence(s) are not a whole number of "
                              "codons in this frame (%s%s); the leftover bases are ignored."
                              % (len(bad), ", ".join(bad[:3]), " ..." if len(bad) > 3 else ""))
+        n_layers = max(1, len(_layers()))
+        csv_bytes = 0
+        if n_bp and w_csv_base.value and w_tok.value:
+            csv_bytes += n_bp * EVO2_DIM_7B * 10 * n_layers      # ~10 chars per number
+        if n_bp and w_csv_res.value and w_codon.value:
+            csv_bytes += (n_bp // 3) * EVO2_DIM_7B * 10 * n_layers
+        if csv_bytes:
+            notes.append("CSV copies will add about <b>%s</b> (text is far bigger than "
+                         "the .npz; untick them if that is awkward)." % _human_bytes(csv_bytes))
+        if w_csv_base.value and not w_tok.value:
+            notes.append("<span style='color:#a60'>'per base' CSV needs the per-base output "
+                         "ticked above.</span>")
+        if w_csv_res.value and not w_codon.value:
+            notes.append("<span style='color:#a60'>'per residue' CSV needs the per-residue "
+                         "output ticked above.</span>")
         longest = max([len(r["seq"]) for r in state["records"]] or [0])
         if w_chunk.value and longest > w_chunk.value:
             notes.append("Sequences longer than %d bp are split into chunks embedded "
@@ -594,6 +623,7 @@ def launch(remote_base="~/evo2_jobs"):
         set_note.value = "<small>%s</small>" % "<br>".join(notes)
 
     for wdg in (w_model, w_layers, w_mean, w_tok, w_codon, w_frame, w_loglik, w_perfile,
+                w_csv_mean, w_csv_base, w_csv_res,
                 w_chunk, w_setup, w_python, w_ckpt, w_hf,
                 w_name, w_cpus, w_mem, w_time):
         wdg.observe(_preview, "value")
@@ -778,9 +808,25 @@ def launch(remote_base="~/evo2_jobs"):
         if st == "PENDING":
             r_log.value += ("\n[pending] waiting for a GPU. The 3 GPU nodes are shared by the "
                             "whole institute; 'Why pending' is in SlurmBuilder's Monitor tab.")
-        if st == "COMPLETED" and e["kind"] == "run" and not e.get("fetched"):
-            _fetch()
+        if st == "COMPLETED" and e["kind"] == "run":
+            if not e.get("fetched"):
+                _fetch()
+            elif not r_out.value:
+                _show_local(e)      # already downloaded: show it without fetching again
         return st
+
+    def _show_local(e):
+        """Render the results panel from the copy already on this machine."""
+        local = RESULTS_DIR / ("%s_%s" % (e["name"], e["job_id"]))
+        if not local.is_dir():
+            e["fetched"] = False            # the folder was moved or deleted
+            _save_json(HISTORY_FILE, history)
+            return
+        names = sorted(str(p.relative_to(local)) for p in local.rglob("*") if p.is_file())
+        per_seq = [n for n in names if n.startswith("per_sequence" + os.sep)
+                   or n.startswith("per_sequence/")]
+        top = [n for n in names if n not in per_seq and os.sep not in n and "/" not in n]
+        r_out.value = _results_html(local, top, [], per_seq)
 
     def _fetch(_=None):
         e = _entry()
@@ -825,6 +871,7 @@ def launch(remote_base="~/evo2_jobs"):
                              html.escape(", ".join(info.get("layers", []))),
                              info.get("embedding_dim"), info.get("seconds"),
                              html.escape(str((info.get("gpu") or {}).get("name", "?")))))
+        got = sorted(got, key=lambda n: (n != "README.txt", n))   # README first
         parts.append("<ul>%s%s</ul>" % (
             "".join("<li>%s</li>" % _download_link(local / n) for n in got),
             ("<li>%d file(s) in <code>per_sequence/</code>, one per sequence</li>"
@@ -832,12 +879,75 @@ def launch(remote_base="~/evo2_jobs"):
         if failed:
             parts.append("<b style='color:#b00'>Not copied:</b> %s"
                          % html.escape(", ".join(failed)))
+        parts.append(_files_table_html(local))
         parts.append(_per_sequence_html(local))
         parts.append("<small>Load in Python: <code>z = numpy.load('%s'); z['ids'], "
                      "z['%s']</code></small>" % (
                          html.escape(str(local / "embeddings_mean.npz")),
                          html.escape((info.get("layers") or [E.DEFAULT_LAYER])[0])))
         return "".join(parts)
+
+    def _files_table_html(local):
+        """The same table as README.txt, built from what this run actually wrote."""
+        info = _load_json(local / "run_info.json", {})
+        layers = info.get("layers") or [E.DEFAULT_LAYER]
+        dim = info.get("embedding_dim")
+        lengths, codons, n_ok = [], [], 0
+        tsv = local / "sequences.tsv"
+        if tsv.exists():
+            lines = tsv.read_text().splitlines()
+            cols = lines[0].split("\t") if lines else []
+            for line in lines[1:]:
+                v = dict(zip(cols, line.split("\t")))
+                if v.get("status") == "ok":
+                    n_ok += 1
+                    lengths.append(v.get("length", 0))
+                    codons.append(v.get("codons", 0))
+        if not dim:                                   # older run, or mean not produced
+            try:
+                import numpy as np
+                z = np.load(str(local / "embeddings_tokens.npz"))
+                dim = int(z[z.files[0]].shape[1])
+            except Exception:
+                dim = "dim"
+        csv = info.get("csv")
+        if csv is None:                               # run predating the csv setting
+            csv = (["mean"] if list(local.glob("embeddings_mean_*.csv")) else []) + \
+                  (["base"] if list(local.glob("csv/*_per_base.csv")) else []) + \
+                  (["residue"] if list(local.glob("csv/*_per_residue.csv")) else [])
+        rows = E.output_rows(layers, dim, n_ok or info.get("n_embedded", 0), lengths, codons,
+                             info.get("pooling") or ["mean"], csv,
+                             loglik=(local / "logprob_per_base.npz").exists(),
+                             per_file=(local / "per_sequence").is_dir())
+        if not rows:
+            return ""
+        cols = [("level", "Level"), ("shape", "Shape"),
+                ("key", "Key in per_sequence/&lt;id&gt;.npz"),
+                ("combined", "Combined NumPy"), ("csv", "Readable CSV")]
+        head = "".join("<th style='text-align:left;padding:3px 10px;font-weight:500'>%s</th>"
+                       % h for _k, h in cols)
+        body = []
+        for r in rows:
+            cells = []
+            for k, _h in cols:
+                v = r[k]
+                if k == "level":
+                    cell = html.escape(v)
+                elif v in ("-", ""):
+                    cell = "<span style='opacity:.5'>&mdash;</span>"
+                elif v.startswith("not written"):
+                    cell = "<i style='opacity:.7'>%s</i>" % html.escape(v)
+                else:
+                    cell = "<code>%s</code>" % html.escape(v)
+                cells.append("<td style='padding:3px 10px;vertical-align:top'>%s</td>" % cell)
+            body.append("<tr>%s</tr>" % "".join(cells))
+        return ("<details style='margin-top:10px'><summary style='cursor:pointer'>"
+                "<b>What's in these files?</b></summary>"
+                "<div style='overflow:auto'><table style='border-collapse:collapse;"
+                "font-size:12px;margin-top:6px'><tr>%s</tr>%s</table></div>"
+                "<small>Each row is the same numbers in up to three places: in that "
+                "sequence's own file, in the file holding all sequences at that level, "
+                "and as CSV.</small></details>" % (head, "".join(body)))
 
     def _per_sequence_html(local):
         """What came out, one row per sequence. Sequences are independent, so nothing is
