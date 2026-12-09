@@ -92,8 +92,67 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
     w_time = W.Text(value="04:00:00", description="Wall time", layout=LAY, style=STYLE)
     w_mail = W.Text(value="", placeholder="optional", description="Email", layout=LAY, style=STYLE)
     w_dir = W.Text(value=remote_base, description="Remote dir", layout=LAY, style=STYLE)
-    w_mods = W.Textarea(value="", placeholder="one module per line, e.g.\nSAMtools/1.22-IGB-gcc-15.2.0",
-                        description="Modules", layout=W.Layout(width="420px", height="80px"), style=STYLE)
+    w_mods = W.Textarea(value="", placeholder="pick from the list above, or type one per line",
+                        description="Selected", layout=W.Layout(width="420px", height="90px"), style=STYLE)
+
+    # --------------------------------------------------- module picker
+    MAX_SHOWN = 500
+    mods = {"all": [], "note": ""}
+    p_search = W.Text(placeholder="search modules, e.g. samtools gcc",
+                      layout=W.Layout(width="320px"), continuous_update=True)
+    p_refresh = W.Button(description="Refresh", icon="refresh", layout=W.Layout(width="95px"),
+                         tooltip="Ask the cluster again (otherwise cached for 24 h)")
+    p_list = W.Select(options=[], rows=9, layout=W.Layout(width="420px"))
+    p_add = W.Button(description="Add", icon="plus", button_style="info",
+                     layout=W.Layout(width="100px"))
+    p_clear = W.Button(description="Clear selected", icon="times", layout=W.Layout(width="140px"))
+    p_note = W.HTML()
+
+    def _filter(*_):
+        terms = p_search.value.lower().split()
+        hits = [m for m in mods["all"] if all(t in m.lower() for t in terms)]
+        p_list.options = hits[:MAX_SHOWN]
+        if mods["all"]:
+            extra = (" - showing first %d, narrow the search" % MAX_SHOWN
+                     if len(hits) > MAX_SHOWN else "")
+            p_note.value = "<small>%s. %d of %d match%s</small>" % (
+                mods["note"], len(hits), len(mods["all"]), extra)
+
+    def _load(refresh=False):
+        if not ok:
+            p_note.value = "<small>Not connected - type module names by hand.</small>"
+            return
+        p_note.value = "<small>Asking the cluster for its module list...</small>"
+        names, note = cl.list_modules(refresh=refresh)
+        mods["all"], mods["note"] = names, note
+        _filter()
+        if not names:
+            p_note.value = "<small>%s - type module names by hand.</small>" % note
+
+    def _add(_=None):
+        m = p_list.value
+        if not m:
+            return
+        cur = [l.strip() for l in w_mods.value.splitlines() if l.strip()]
+        if m not in cur:
+            # One version per tool: replace an older pick of the same name.
+            base = m.split("/")[0]
+            cur = [c for c in cur if c.split("/")[0] != base] + [m]
+            w_mods.value = "\n".join(cur)
+
+    p_search.observe(_filter, "value")
+    p_refresh.on_click(lambda _: _load(refresh=True))
+    p_add.on_click(_add)
+    p_clear.on_click(lambda _: setattr(w_mods, "value", ""))
+
+    module_box = W.VBox([
+        W.HTML("<b>Modules</b>"),
+        W.HBox([p_search, p_refresh]),
+        p_list,
+        W.HBox([p_add, p_clear]),
+        w_mods,
+        p_note,
+    ])
     w_venv = W.Text(value="", placeholder="optional, e.g. ~/models/venv",
                     description="venv", layout=LAY, style=STYLE)
     w_body = W.Textarea(value="echo hello from $(hostname)",
@@ -128,8 +187,15 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
 
     def _validate():
         a = _args()
-        return S.validate(a["partition"], a["cpus"], a["mem_gb"], a["gpus"],
-                          a["walltime"], a["body"], a["nodes"])
+        errs, warns = S.validate(a["partition"], a["cpus"], a["mem_gb"], a["gpus"],
+                                 a["walltime"], a["body"], a["nodes"])
+        if mods["all"]:
+            known = set(mods["all"])
+            for m in [m.strip() for m in a["modules"] if m.strip()]:
+                if m not in known:
+                    warns.append("Module %r is not in the cluster's list. `module load` of a "
+                                 "wrong name fails inside the job; pick it from the list." % m)
+        return errs, warns
 
     def _report(errs, warns):
         for e in errs:
@@ -197,7 +263,7 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
 
     build_tab = W.VBox([
         W.HBox([W.VBox([w_name, w_part, w_nodes, w_cpus, w_mem, w_gpus, w_time, w_mail, w_dir]),
-                W.VBox([w_mods, w_venv])]),
+                W.VBox([module_box, w_venv])]),
         w_body,
         W.HBox([b_val, b_dry, b_sub]),
         W.HTML("<b>Generated script</b> (read-only - edit the fields above)"),
@@ -242,6 +308,7 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
 
     _limits()
     _preview()
+    _load()
     ui = W.VBox([W.HTML("<h2>IGB Slurm Job Builder</h2>"), st_box, tabs])
     display(ui)
     return None          # nothing echoed under the UI

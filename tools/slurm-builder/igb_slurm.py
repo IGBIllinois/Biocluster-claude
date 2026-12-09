@@ -28,7 +28,7 @@ import sys
 
 __all__ = [
     "PARTITIONS", "PARTITION_SOURCE", "DEFAULT_TIME_MIN",
-    "build_script", "validate", "Cluster", "SubmitResult",
+    "build_script", "validate", "Cluster", "SubmitResult", "parse_module_avail",
 ]
 
 DEFAULT_TIME_MIN = 240
@@ -242,6 +242,24 @@ def build_script(jobname="job", partition="normal", nodes=1, cpus=8, mem_gb=16,
     return "\n".join(L) + "\n"
 
 
+# --------------------------------------------------------------------------- modules
+def parse_module_avail(text):
+    """Turn `module -t avail` output (Lmod or Tcl) into a sorted, de-duplicated list.
+
+    Drops path headers ("/opt/modulefiles:"), bare directory lines ("gcc/"), markers
+    such as "(default)" / "(D)" / "<aL>", and blank or error lines.
+    """
+    names = set()
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.endswith(":") or s.endswith("/") or " " in s:
+            continue                       # headers, directories, prose/error lines
+        s = re.sub(r"(\([^)]*\)|<[^>]*>)+$", "", s)
+        if s and not s.startswith(("-", "/")):
+            names.add(s)
+    return sorted(names, key=str.lower)
+
+
 # ------------------------------------------------------------------------- transport
 class SubmitResult(object):
     def __init__(self, ok, job_id=None, stdout="", stderr="", script_path=""):
@@ -392,6 +410,41 @@ class Cluster(object):
                % (shlex.quote(b64), remote, remote, remote))
         rc, out, err = self.run(cmd, timeout=120)
         return (out or err).strip()
+
+    # ---- modules
+    def list_modules(self, cache_hours=24, refresh=False):
+        """Return (sorted module names, note) from `module -t avail` on the cluster.
+
+        Cached per alias in ~/.cache/igb_slurm/ so reopening the notebook is instant;
+        refresh=True forces a fresh query. On failure returns ([], reason).
+        """
+        import time
+        cache = (pathlib.Path.home() / ".cache" / "igb_slurm"
+                 / ("modules_%s.txt" % re.sub(r"[^A-Za-z0-9._-]", "_",
+                                              self.alias if self.mode == "ssh" else "local")))
+        if not refresh:
+            try:
+                age_h = (time.time() - cache.stat().st_mtime) / 3600
+                if age_h < cache_hours:
+                    names = [l for l in cache.read_text().splitlines() if l.strip()]
+                    if names:
+                        return names, "%d modules (cached %.0f h ago)" % (len(names), age_h)
+            except OSError:
+                pass
+        # Lmod and Tcl modules both write `avail` to stderr; merge it into stdout.
+        rc, out, err = self.run("module -t avail 2>&1", timeout=180)
+        names = parse_module_avail(out)
+        if not names:
+            msg = (out + err).strip().splitlines()
+            return [], ("could not list modules (rc=%s): %s"
+                        % (rc, msg[-1] if msg else "no output"))
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with open(str(cache), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(names) + "\n")
+        except OSError:
+            pass
+        return names, "%d modules (fresh from the cluster)" % len(names)
 
     # ---- monitoring
     def squeue(self):
