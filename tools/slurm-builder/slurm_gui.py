@@ -55,28 +55,100 @@ def _status_text(cl):
     return ok, "\n".join(lines)
 
 
-def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
+HUB_URL = "https://bioapps3.igb.illinois.edu/jupyter"
+_HOST_FILE = pathlib.Path.home() / ".cache" / "igb_slurm" / "ssh_host.txt"
+
+
+def _remembered_host():
+    """Host for off-cluster use: $SLURM_SSH_HOST, else what this user last connected to."""
+    env = os.environ.get("SLURM_SSH_HOST", "").strip()
+    if env:
+        return env
+    try:
+        return _HOST_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _remember_host(host):
+    try:
+        _HOST_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _HOST_FILE.write_text(host + "\n")
+    except OSError:
+        pass
+
+
+def launch(remote_base="~/slurm_jobs"):
     """Build and display the whole SlurmBuilder UI.
 
-    ssh_alias   : only used off-cluster (laptop -> cluster), as in `ssh igb`.
-    remote_base : jobs land in remote_base/<jobname>/.
+    On the cluster (JupyterHub or a login node) it talks to Slurm directly - nothing to
+    configure. Anywhere else it shows a collapsed "connect over SSH" section where the
+    user enters their own SSH host; no host is built in.
+
+    remote_base : jobs land in remote_base/<jobname>/ on the cluster.
     """
     try:                                   # so igb_slurm's cwd search also finds skills/
         os.chdir(str(_HERE))
     except OSError:
         pass
 
-    cl = S.Cluster(ssh_alias)
+    C = {"cl": S.Cluster(), "ok": False}   # auto: direct on the cluster, else ssh (no host yet)
+    on_cluster = C["cl"].mode == "local"
     last = {"job_id": None, "workdir": None}
 
     # ------------------------------------------------------------------ status
-    ok, status = _status_text(cl)
     st_out = W.Output()
-    with st_out:
-        print(status)
     st_box = W.Accordion(children=[st_out])
-    st_box.set_title(0, "Status: %s - %s" % ("connected" if ok else "CONNECTION FAILED", cl.where))
-    st_box.selected_index = None if ok else 0          # open it only when something is wrong
+
+    def _refresh_status():
+        cl = C["cl"]
+        with st_out:
+            clear_output()
+            if cl.mode == "ssh" and not cl.alias:
+                C["ok"] = False
+                print("This notebook is not running on the cluster.\n\n"
+                      "Open it on the IGB JupyterHub instead:\n  %s\n\n"
+                      "(Advanced: to submit from this computer over SSH, use the\n"
+                      " 'Connect from this computer' section below.)" % HUB_URL)
+                st_box.set_title(0, "Status: not on the cluster - open this on the IGB JupyterHub")
+                st_box.selected_index = 0
+                return
+            C["ok"], status = _status_text(cl)
+            print(status)
+        st_box.set_title(0, "Status: %s - %s"
+                         % ("connected" if C["ok"] else "CONNECTION FAILED", cl.where))
+        st_box.selected_index = None if C["ok"] else 0   # open only when something is wrong
+
+    # ------------------------------------------- off-cluster ssh (hidden by default)
+    s_host = W.Text(value=_remembered_host(), placeholder="ssh alias or netid@hostname",
+                    description="SSH host", layout=W.Layout(width="420px"),
+                    style={"description_width": "80px"})
+    s_go = W.Button(description="Connect", icon="plug", button_style="info")
+    s_msg = W.HTML("<small>Uses your own ssh client, ~/.ssh/config and keys; "
+                   "`ssh &lt;host&gt;` must already work in a terminal without a password "
+                   "prompt. Nothing is stored except the host name, so it is filled in next "
+                   "time.</small>")
+    ssh_box = W.Accordion(children=[W.VBox([W.HBox([s_host, s_go]), s_msg])])
+    ssh_box.set_title(0, "Connect from this computer (SSH) - advanced")
+    ssh_box.selected_index = None
+    ssh_box.layout.display = "none" if on_cluster else None
+
+    def _connect(_=None):
+        host = s_host.value.strip()
+        if not host:
+            return
+        s_go.disabled, s_go.description = True, "Connecting..."
+        try:
+            C["cl"] = S.Cluster(host, mode="ssh")
+            _refresh_status()
+            if C["ok"]:
+                _remember_host(host)
+                ssh_box.selected_index = None
+            _load()
+        finally:
+            s_go.disabled, s_go.description = False, "Connect"
+
+    s_go.on_click(_connect)
 
     # ---------------------------------------------------------- build & submit
     LAY = W.Layout(width="420px")
@@ -119,11 +191,11 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
                 mods["note"], len(hits), len(mods["all"]), extra)
 
     def _load(refresh=False):
-        if not ok:
+        if not C["ok"]:
             p_note.value = "<small>Not connected - type module names by hand.</small>"
             return
         p_note.value = "<small>Asking the cluster for its module list...</small>"
-        names, note = cl.list_modules(refresh=refresh)
+        names, note = C["cl"].list_modules(refresh=refresh)
         mods["all"], mods["note"] = names, note
         _filter()
         if not names:
@@ -219,7 +291,7 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
                 print("\nFix the errors above first.")
                 return
             print("\nAsking Slurm whether it would schedule this (nothing is queued)...")
-            print(cl.dry_run(S.build_script(**_args())))
+            print(C["cl"].dry_run(S.build_script(**_args())))
 
     def on_submit(_):
         with out:
@@ -232,10 +304,10 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
             a = _args()
             wd = w_dir.value.strip().rstrip("/") + "/" + a["jobname"]
             if wd.startswith("~"):
-                _rc, home, _e = cl.run("echo $HOME")
+                _rc, home, _e = C["cl"].run("echo $HOME")
                 wd = home.strip() + wd[1:]
             print("\nsubmitting to", wd)
-            res = cl.submit(S.build_script(**a), wd, a["jobname"])
+            res = C["cl"].submit(S.build_script(**a), wd, a["jobname"])
             if res.ok:
                 last["job_id"], last["workdir"] = res.job_id, wd
                 m_job.value = res.job_id            # Monitor tab follows the new job
@@ -287,17 +359,17 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
 
     def _tail():
         wd = last["workdir"]
-        return cl.tail(wd + "/run.log") if wd else "No job submitted from this session yet."
+        return C["cl"].tail(wd + "/run.log") if wd else "No job submitted from this session yet."
 
     monitor_tab = W.VBox([
         W.HTML("Works on the job just submitted, or type any job id."),
         W.HBox([m_job]),
-        W.HBox([_mk("My queue", cl.squeue),
-                _mk("Today (sacct)", lambda: cl.sacct("today")),
-                _mk("Why pending?", lambda: cl.why_pending(m_job.value.strip())),
-                _mk("Efficiency (seff)", lambda: cl.seff(m_job.value.strip())),
+        W.HBox([_mk("My queue", lambda: C["cl"].squeue()),
+                _mk("Today (sacct)", lambda: C["cl"].sacct("today")),
+                _mk("Why pending?", lambda: C["cl"].why_pending(m_job.value.strip())),
+                _mk("Efficiency (seff)", lambda: C["cl"].seff(m_job.value.strip())),
                 _mk("Tail run.log", _tail),
-                _mk("Cancel", lambda: cl.cancel(m_job.value.strip()), "danger")]),
+                _mk("Cancel", lambda: C["cl"].cancel(m_job.value.strip()), "danger")]),
         m_out,
     ])
 
@@ -308,7 +380,11 @@ def launch(ssh_alias="igb", remote_base="~/slurm_jobs"):
 
     _limits()
     _preview()
-    _load()
-    ui = W.VBox([W.HTML("<h2>IGB Slurm Job Builder</h2>"), st_box, tabs])
+    ui = W.VBox([W.HTML("<h2>IGB Slurm Job Builder</h2>"), st_box, ssh_box, tabs])
     display(ui)
+    if not on_cluster and s_host.value.strip():
+        _connect()                    # this user connected before: reconnect quietly
+    else:
+        _refresh_status()
+        _load()
     return None          # nothing echoed under the UI

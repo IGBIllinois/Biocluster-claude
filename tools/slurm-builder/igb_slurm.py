@@ -274,11 +274,12 @@ class SubmitResult(object):
 class Cluster(object):
     """Run commands on the cluster through the system ssh client.
 
-    `alias` is whatever you use at a shell: `ssh igb` -> Cluster("igb"). Your
+    `alias` is whatever you type after `ssh` at a shell: a Host alias from your
+    ~/.ssh/config or a full user@hostname. It is only needed off-cluster. Your
     ~/.ssh/config, keys and agent are inherited; nothing is stored here.
     """
 
-    def __init__(self, alias="igb", timeout=120, mode="auto"):
+    def __init__(self, alias="", timeout=120, mode="auto"):
         """mode: 'auto' | 'local' | 'ssh'.
 
         'auto' runs commands directly when `sbatch` is already on PATH — i.e. when the
@@ -286,7 +287,7 @@ class Cluster(object):
         an interactive job). Otherwise it goes over ssh.
         """
         import shutil as _sh
-        self.alias, self.timeout = alias, timeout
+        self.alias, self.timeout = (alias or "").strip(), timeout
         if mode == "auto":
             mode = "local" if _sh.which("sbatch") else "ssh"
         if mode not in ("local", "ssh"):
@@ -302,6 +303,9 @@ class Cluster(object):
         """Run a command. Returns (rc, stdout, stderr)."""
         if self.mode == "local":
             argv = ["bash", "-lc", command]
+        elif not self.alias:
+            return 2, "", ("No SSH host set. Enter the host you use with `ssh` "
+                           "(an alias from ~/.ssh/config, or user@hostname).")
         else:
             argv = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
                     self.alias, "bash -lc " + shlex.quote(command)]
@@ -322,7 +326,7 @@ class Cluster(object):
         """Explain WHY a connection failed, from this process's point of view.
 
         The common trap: Jupyter running somewhere other than the shell you normally
-        ssh from (WSL, a container, a remote server). Then `ssh igb` works in your
+        ssh from (WSL, a container, a remote server). Then `ssh <host>` works in your
         terminal and fails here, because this process reads a different ~/.ssh/config.
         """
         import shutil as _sh
@@ -343,7 +347,7 @@ class Cluster(object):
             hosts = [h for line in hosts for h in line.split()]
             lines.append("~/.ssh/config   : %d Host entries -> %s"
                          % (len(hosts), ", ".join(hosts[:12]) or "(none)"))
-            if self.alias not in hosts:
+            if self.alias not in hosts and "@" not in self.alias and "." not in self.alias:
                 lines.append("  !! %r is NOT one of them. That is why the hostname will "
                              "not resolve." % self.alias)
         else:
@@ -354,7 +358,7 @@ class Cluster(object):
         lines.append("If `ssh %s` works in your terminal but not here, this kernel is "
                      "running as a\ndifferent user or on a different machine (WSL, a "
                      "container, a remote Jupyter\nserver). Either start Jupyter from "
-                     "that same shell, or set SSH_ALIAS to a\nfull user@host and point "
+                     "that same shell, or enter a full user@hostname as the\nSSH host and point "
                      "IdentityFile at a key this process can read." % self.alias)
         return "\n".join(lines)
 
